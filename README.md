@@ -5,6 +5,10 @@ Drop-in **Strassen–Winograd** matrix multiplication for [MLX](https://github.c
 DropSW accelerates LLM prefill (time-to-first-token) for dense **FP16**, **BF16**, **FP32**, and **4-bit / 8-bit affine group-quantized** models (`group_size` 32 or 64) with no increase in weight RAM and only modest (1/2GB) increase in scratch buffer
 size during compute, and automatically falls back to native MLX kernels during single-token decode (`M = 1`), short prompts, and fine-grained sparse MoE expert calls.
 
+Please use with appropriate caution: This code was primarily AI generated and has only been
+tested on two machines by the author. It is being released primarily to verify reseach results and
+to serve as a reference for integrating into real LLM serving.
+
 ## Installation
 
 ```bash
