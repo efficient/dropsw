@@ -9,6 +9,9 @@ Please use with appropriate caution: This code was primarily AI generated and ha
 tested on two machines by the author. It is being released primarily to verify reseach results and
 to serve as a reference for integrating into real LLM serving.
 
+This work was supported by the Carnegie Mellon University [Parallel Data Lab](https://pdl.cmu.edu/).
+If you find it valuable, please [support our research](https://www.pdl.cmu.edu/giving.shtml).
+
 ## Installation
 
 ```bash
