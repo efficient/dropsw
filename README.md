@@ -2,6 +2,8 @@
 
 Drop-in **Strassen–Winograd** matrix multiplication for [MLX](https://github.com/ml-explore/mlx) and [`mlx-lm`](https://github.com/ml-explore/mlx-lm) on Apple Silicon.
 
+This is the code release corresponding to the paper [Strassen-Winograd Matrix Multiplies and Apple Silicon: Two Fast Things That Go Fast Together](https://arxiv.org/abs/2612.03052)
+
 DropSW accelerates LLM prefill (time-to-first-token) for dense **FP16**, **BF16**, **FP32**, and **4-bit / 8-bit affine group-quantized** models (`group_size` 32 or 64) with no increase in weight RAM and only modest (1/2GB) increase in scratch buffer
 size during compute, and automatically falls back to native MLX kernels during single-token decode (`M = 1`), short prompts, and fine-grained sparse MoE expert calls.
 
