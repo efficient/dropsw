@@ -1954,7 +1954,7 @@ sw_pure_mlx_nt_k1 = pure_sw_linear_k1
 # ===========================================================================
 
 def _default_dense_depth(M: int, K: int, N: int, dtype, bf16_transient_fp16: bool = True) -> int:
-    if M < 1536 or min(K, N) < 2048:
+    if M < 1500 or min(K, N) < 2048:
         return 0
     if dtype not in (mx.float16, mx.bfloat16, mx.float32):
         return 0
@@ -1965,7 +1965,7 @@ def _default_dense_depth(M: int, K: int, N: int, dtype, bf16_transient_fp16: boo
         return 0
     if (
         (dtype == mx.float16 or (dtype == mx.bfloat16 and bf16_transient_fp16))
-        and M >= 2048
+        and M >= 1920
         and min(K, N) >= 4096
         and (K % (4 * vec) == 0)
         and (N % (4 * vec) == 0)
@@ -2188,11 +2188,11 @@ class SWConfig:
         max_depth_fp16: int = 2,
         max_depth_bf16: int = 1,       # Pure-BF16 cap; BF16 uses k=2 via transient FP16 when enabled
         max_depth_fp32: int = 1,
-        min_M: int = 1536,
-        min_M_quantized: int = 768,    # Quantized (Q4/Q8) crossover threshold (M >= 768)
+        min_M: int = 1500,             # 1500 (not 1536) so mlx-lm S=1536 (1535 prefill tokens) triggers
+        min_M_quantized: int = 760,    # Quantized (Q4/Q8) crossover threshold (covers S=768 -> 767 tokens)
         min_K: int = 2048,
         min_N: int = 2048,
-        min_M_k2: int = 2048,          # Flat 7xBatch7 + A3 beats k=1 from S=2048+ on M1-M4
+        min_M_k2: int = 1920,          # Covers mlx-lm S=2048 (2047 prefill tokens) with Flat 7xBatch7 + A3
         min_KN_k2: int = 4096,
         flat_k2: bool = True,          # A0: one-pass Flat 7xBatch7 <4,4,4;49> transforms at k=2
         bf16_transient_fp16: bool = True,   # A1: run BF16 k=2 in transient FP16 (faster + ~2.5x lower error)

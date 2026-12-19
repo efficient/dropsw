@@ -277,11 +277,11 @@ def _default_quant_depth(
     flat_k2: bool = True,
     bf16_transient_fp16: bool = True,
 ) -> int:
-    if M < 768 or min(K, N) < 2048:
+    if M < 760 or min(K, N) < 2048:
         return 0
     if (
         (dtype == mx.float16 or (dtype == mx.bfloat16 and flat_k2 and bf16_transient_fp16))
-        and M >= 2048
+        and M >= 1920
         and min(K, N) >= 4096
         and (K % 32 == 0)
         and (N % 32 == 0)
