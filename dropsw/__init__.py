@@ -11,6 +11,21 @@ from typing import Optional
 
 import mlx.nn as nn
 
+from .calibration import (
+    calibrate_device,
+    gpu_architecture,
+    gpu_generation,
+    make_calibrated_config,
+)
+from .coexec import sw_coexec_matmul
+from .flat_k2 import (
+    mega_fuse_swiglu_flat_k2,
+    precompute_flat_A,
+    precompute_flat_WT_dense,
+    precompute_flat_WT_quantized,
+    sw_flat_k2_dense,
+    sw_flat_k2_quantized,
+)
 from .linear import (
     SWConfig,
     SWLinear,
@@ -27,6 +42,10 @@ from .moe import (
     sw_moe_3d_zerocopy,
     sw_moe_matmul,
 )
+from .prefill import (
+    plan_prefill_chunks,
+    prefill,
+)
 from .quantized import (
     SWQuantizedLinear,
     call_dequant_fused_WT,
@@ -34,7 +53,7 @@ from .quantized import (
     sw_quantized_matmul,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "__version__",
@@ -44,7 +63,16 @@ __all__ = [
     "patch_model",
     "patch_model_sw",
     "patch_quantized_model_sw",
+    "prefill",
+    "plan_prefill_chunks",
+    "calibrate_device",
+    "make_calibrated_config",
+    "gpu_architecture",
+    "gpu_generation",
     "sw_linear_matmul",
+    "sw_flat_k2_dense",
+    "sw_flat_k2_quantized",
+    "sw_coexec_matmul",
     "pure_sw_linear_k1",
     "sw_pure_mlx_nt_k1",
     "sw_quantized_matmul",
@@ -52,7 +80,11 @@ __all__ = [
     "sw_moe_3d_zerocopy",
     "sw_hybrid_7xB7_k2_f16",
     "sw_down_from_gate_up",
+    "mega_fuse_swiglu_flat_k2",
     "precompute_A",
+    "precompute_flat_A",
+    "precompute_flat_WT_dense",
+    "precompute_flat_WT_quantized",
     "call_dequant_fused_WT",
     "fuse_model_qkv_gate_up",
 ]

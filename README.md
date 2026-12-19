@@ -61,47 +61,59 @@ from dropsw import SWConfig, patch_model
 cfg = SWConfig(
     enabled=True,                     # Toggle on/off live without re-patching
     backend="metal",                  # "metal" (128-bit Metal kernels) or "pure" (zero custom shaders)
-    max_depth_fp16=2,                 # Strassen-Winograd depth for FP16 (k=1 at M>=1536, k=2 at M>=3840)
-    max_depth_bf16=1,                 # Capped at k=1 for BF16 numerical stability
+    max_depth_fp16=2,                 # Strassen-Winograd depth for FP16 (k=2 at M>=2048 via Flat 7xBatch7)
+    max_depth_bf16=1,                 # Pure-BF16 cap; BF16 uses k=2 via transient FP16 when enabled
     min_M=1536,                       # Dense FP16/BF16/FP32 crossover threshold
     min_M_quantized=768,              # Q4/Q8 quantized crossover threshold
-    peel_head=1,                      # Peel row 0 (<bos>) to native GEMM/QMM to avoid outlier contamination
-    peel_head_mode="down_only",       # Apply outlier peeling on down_proj layers
+    min_M_k2=2048,                    # Flat 7xBatch7 k=2 threshold (M >= 2048, min(K, N) >= 4096)
+    flat_k2=True,                     # One-pass <4,4,4;49> Flat 7xBatch7 transforms at k=2
+    bf16_transient_fp16=True,         # Execute BF16 k=2 in transient FP16 (faster + lower error)
+    bf16_fp16_guard="down_only",      # Absmax overflow guard ("none" | "down_only" | "non_norm" | "all")
+    zero_mask_peel=True,              # Zero-row masking & padding in Flat k=2 instead of 256-row peeling
+    mega_fuse_swiglu=True,            # PackC(gate)+PackC(up)->SwiGLU->FlatA(down) mega-fusion (auto-gated on M3/M4+)
+    peel_head=1,                      # Mask/peel row 0 (<bos>) to native GEMM/QMM to avoid outlier contamination
+    peel_head_mode="down_only",       # Apply outlier handling on down_proj layers
     skip_peel_on_cache_offset=True,   # Skip head peel when cache.offset > 0 (prefix cache / chunks 2..C)
     peel_rows=None,                   # Optional list of sequence-start row indices for ragged batching
     outlier_threshold=None,           # Optional dynamic SIMD row_absmax multiple (e.g. 32.0) for non-row-0 sinks
-    shared_A=True,                    # Share FusedA transform across sibling gate_proj & up_proj
-    fuse_swiglu_A=False,              # Optional: fuse SiLU(gate)*up -> down_proj FusedA (M >= 4096)
-    fuse_rmsnorm_A=False,             # Optional: fuse RMSNorm -> FusedA on standard Llama blocks (M >= 4096)
+    shared_A=True,                    # Share FusedA / FlatA transform across sibling gate_proj & up_proj
+    fuse_swiglu_A=True,               # Fuse SiLU(gate)*up -> down_proj FusedA (M >= 4096, k=1/rec)
+    fuse_rmsnorm_A=True,              # Fuse RMSNorm -> FusedA on standard Llama blocks (M >= 4096, k=1/rec)
 )
 patch_model(model, cfg)
+
+# Optional balanced prefill planner (avoids ragged sub-crossover tails):
+cache = dropsw.prefill(model, prompt_tokens, max_chunk=4096)
 ```
 
-### Standalone Matrix Multiply APIs
+### Standalone Matrix Multiply & Utility APIs
 
 You can also call the operators directly without patching a model:
 
-- `dropsw.sw_linear_matmul(A, W, depth=None, peel_head=0, peel_rows=None, outlier_threshold=None)` — computes `A @ W.T` for 2D `FP16`/`BF16`/`FP32` tensors (`depth=None` auto-selects `k` using DropSW's roofline dispatch thresholds).
+- `dropsw.sw_linear_matmul(A, W, depth=None, peel_head=0, peel_rows=None, outlier_threshold=None)` — computes `A @ W.T` for 2D `FP16`/`BF16`/`FP32` tensors (`depth=None` auto-selects `k` using `Flat 7×Batch7` at `k = 2`).
+- `dropsw.sw_flat_k2_dense(A, W, mask_head=0)` / `dropsw.sw_flat_k2_quantized(...)` — one-pass `<4,4,4;49>` `Flat 7×Batch7` `k = 2` matmuls for FP16 and transient-FP16 BF16.
 - `dropsw.pure_sw_linear_k1(A, W, peel_head=0)` — shader-free `k = 1` Strassen–Winograd reference implementation using `@mx.compile` and `mx.addmm`.
 - `dropsw.sw_quantized_matmul(A, wq, scales, biases, N, K, bits, depth=None, group_size=64, peel_head=0, ...)` — fused `dequant_fused_WT` + Strassen–Winograd for 4-bit/8-bit affine quantized weights.
+- `dropsw.prefill(model, tokens, cache=None, max_chunk=4096)` / `dropsw.plan_prefill_chunks(...)` — balanced chunk prefill planner compatible with `mlx_lm.generate(..., prompt_cache=cache)`.
+- `dropsw.calibrate_device()` / `dropsw.make_calibrated_config()` — ~150 ms per-chip GPU throughput/bandwidth calibration.
+- `dropsw.sw_coexec_matmul(A, W, cpu_frac=0.1875)` — optional zero-copy CPU-SME/AMX (`Accelerate` `BNNSMatMul`) + GPU `Flat 7×Batch7` co-execution for dense FP16/BF16 GEMMs (set `VECLIB_MAXIMUM_THREADS=1`).
 - `dropsw.sw_moe_matmul(A, W, min_M=1536, min_KN=2048)` — 3D in-place 6th-leaf-fused batched matmul `(B, M, K) @ (B, N, K).swapaxes(-1, -2)` for coarse 3D batched GEMMs (auto-falls back to native `mx.matmul` on fine-grained sparse MoEs).
 - `dropsw.sw_hybrid_7xB7_k2_f16(A, W, peel_head=0)` — Hybrid `7 × Batch7` `k = 2` FP16 schedule (outer in-place `k = 1` + inner 3D `Batch7` GEMMs).
 
 ## End-to-End Prefill Speedups (`mlx-lm`, Apple M4 Pro)
 
-Measured on Apple M4 Pro (20-core GPU, 64 GB, MLX 0.32.5, `mlx-lm` 0.32.2; speedup = $t_{\text{native}} / t_{\text{DropSW}}$, higher is better; zero decode regression; `+0.3–0.7 GB` transient MLX peak allocator delta at `S <= 4096` and `0%` permanent weight RAM overhead):
+Measured on Apple M4 Pro (20-core GPU, 64 GB, MLX 0.32.5, `mlx-lm` 0.32.2; speedup = $t_{\text{native}} / t_{\text{DropSW}}$, higher is better; zero decode regression and `0%` permanent weight RAM overhead):
 
-| Model & Precision | `S = 1024` | `S = 2048` | `S = 4096` | `S = 8192` | Batched `4 × 2048` | WikiText-2 ΔPPL |
+| Model & Precision | `S = 2048` | `S = 4096` | `S = 5000` (ragged) | `S = 8192` | `S = 16384` | WikiText-2 ΔPPL |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Llama-3.1-8B Q4 (FP16 act.)** | 1.09× | 1.15× | **1.25×** | **1.24×** | — | `-0.0004` |
-| **Llama-3.1-8B Q4 (BF16 act.)** | 1.09× | 1.15× | **1.17×** | **1.16×** | — | `0.0000` |
-| **Llama-3.1-8B Q8 (FP16 act.)** | 1.09× | 1.17× | **1.23×** | **1.25×** | — | `-0.0001` |
-| **Llama-3.1-8B Q8 (BF16 act.)** | 1.08× | 1.14× | **1.17×** | **1.17×** | — | `+0.0037` |
-| **Qwen3.8-27B Q4/Q8 (BF16 act.)** | 1.10× | **1.21×** | **1.20×** | — | — | `-0.0035` |
-| **Llama-3.1-8B Dense FP16** | — | 1.06× | **1.10×** | **1.12×** | **1.13×** (`1.14×`*) | `+0.0002` |
-| **Llama-3.1-8B Dense BF16** | — | 1.06× | **1.07×** | **1.08×** | **1.09×** | `+0.0006` |
+| **Muse Glimmer 1.5 30B Q4 (BF16 act.)** | 1.15× | **1.29×** (`1.31×`*) | **1.26×** | **1.26×** (`1.30×`*) | **1.25×** | `+0.0053` |
+| **Llama-3.1-8B Q4 (BF16 act.)** | **1.21×** | **1.27×** | **1.23×** | **1.27×** | — | `+0.0031` |
+| **Llama-3.1-8B Dense BF16** | 1.11× | **1.13×** | **1.13×** | **1.15×** | — | `-0.0004` |
+| **Llama-3.1-8B Q4 (FP16 act.)** | 1.15× | **1.25×** | — | **1.24×** | — | `-0.0004` |
+| **Llama-3.1-8B Q8 (FP16 act.)** | 1.17× | **1.23×** | — | **1.25×** | — | `-0.0001` |
+| **Llama-3.1-8B Dense FP16** | 1.06× | **1.10×** | — | **1.12×** | — | `+0.0002` |
 
-*\*With `fuse_swiglu_A=True` and `fuse_rmsnorm_A=True`.*
+*\*Muse Glimmer 1.5 speedups vs `mlx-lm` default `prefill_step_size=2048` (`1.31×` vs `step=4096`).*
 
 ## How It Works
 

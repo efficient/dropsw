@@ -139,12 +139,17 @@ _FUSED_A_F16 = mx.fast.metal_kernel(
         uint r0 = (rowOff + gy) * ldA8 + colOff8 + gx;
         uint r1 = (rowOff + gy + hm) * ldA8 + colOff8 + gx;
         half8_t a00 = A8[r0], a01 = A8[r0 + hk8], a10 = A8[r1], a11 = A8[r1 + hk8];
-        half4 s1l = a10.lo + a11.lo, s1h = a10.hi + a11.hi;
-        half4 s2l = s1l - a00.lo,    s2h = s1h - a00.hi;
-        half4 s4l = a01.lo - s2l,    s4h = a01.hi - s2h;
-        half4 s3l = a00.lo - a10.lo, s3h = a00.hi - a10.hi;
+        float4 a00l = float4(a00.lo), a00h = float4(a00.hi);
+        float4 a01l = float4(a01.lo), a01h = float4(a01.hi);
+        float4 a10l = float4(a10.lo), a10h = float4(a10.hi);
+        float4 a11l = float4(a11.lo), a11h = float4(a11.hi);
+        float4 s1l = a10l + a11l, s1h = a10h + a11h;
+        float4 s2l = s1l - a00l,  s2h = s1h - a00h;
+        float4 s4l = a01l - s2l,  s4h = a01h - s2h;
+        float4 s3l = a00l - a10l, s3h = a00h - a10h;
         uint o = gy * hk8 + gx;
-        o_S2[o] = {s2l, s2h}; o_S4[o] = {s4l, s4h}; o_S1[o] = {s1l, s1h}; o_S3[o] = {s3l, s3h};
+        o_S2[o] = {half4(s2l), half4(s2h)}; o_S4[o] = {half4(s4l), half4(s4h)};
+        o_S1[o] = {half4(s1l), half4(s1h)}; o_S3[o] = {half4(s3l), half4(s3h)};
     """,
 )
 
@@ -246,12 +251,17 @@ _FUSED_WT_F16 = mx.fast.metal_kernel(
         uint r0 = (rowOff + gy) * ldW8 + colOff8 + gx;
         uint r1 = (rowOff + gy + hn) * ldW8 + colOff8 + gx;
         half8_t w00 = W8[r0], w01 = W8[r0 + hk8], w10 = W8[r1], w11 = W8[r1 + hk8];
-        half4 t1l = w10.lo - w00.lo, t1h = w10.hi - w00.hi;
-        half4 t2l = w11.lo - t1l,    t2h = w11.hi - t1h;
-        half4 t3l = w11.lo - w10.lo, t3h = w11.hi - w10.hi;
-        half4 t4l = t2l - w01.lo,    t4h = t2h - w01.hi;
+        float4 w00l = float4(w00.lo), w00h = float4(w00.hi);
+        float4 w01l = float4(w01.lo), w01h = float4(w01.hi);
+        float4 w10l = float4(w10.lo), w10h = float4(w10.hi);
+        float4 w11l = float4(w11.lo), w11h = float4(w11.hi);
+        float4 t1l = w10l - w00l, t1h = w10h - w00h;
+        float4 t2l = w11l - t1l,  t2h = w11h - t1h;
+        float4 t3l = w11l - w10l, t3h = w11h - w10h;
+        float4 t4l = t2l - w01l,  t4h = t2h - w01h;
         uint o = gy * hk8 + gx;
-        o_T2[o] = {t2l, t2h}; o_T3[o] = {t3l, t3h}; o_T4[o] = {t4l, t4h}; o_T1[o] = {t1l, t1h};
+        o_T2[o] = {half4(t2l), half4(t2h)}; o_T3[o] = {half4(t3l), half4(t3h)};
+        o_T4[o] = {half4(t4l), half4(t4h)}; o_T1[o] = {half4(t1l), half4(t1h)};
     """,
 )
 
@@ -1943,7 +1953,7 @@ sw_pure_mlx_nt_k1 = pure_sw_linear_k1
 # 4. Top-level drop-in sw_linear_matmul(A, W) dispatcher
 # ===========================================================================
 
-def _default_dense_depth(M: int, K: int, N: int, dtype) -> int:
+def _default_dense_depth(M: int, K: int, N: int, dtype, bf16_transient_fp16: bool = True) -> int:
     if M < 1536 or min(K, N) < 2048:
         return 0
     if dtype not in (mx.float16, mx.bfloat16, mx.float32):
@@ -1953,9 +1963,19 @@ def _default_dense_depth(M: int, K: int, N: int, dtype) -> int:
     vec = 4 if dtype == mx.float32 else 8
     if (K % (2 * vec) != 0) or (N % (2 * vec) != 0):
         return 0
-    if dtype == mx.float16 and M >= 3840 and min(K, N) >= 4096 and (K % (4 * vec) == 0) and (N % (4 * vec) == 0):
+    if (
+        (dtype == mx.float16 or (dtype == mx.bfloat16 and bf16_transient_fp16))
+        and M >= 2048
+        and min(K, N) >= 4096
+        and (K % (4 * vec) == 0)
+        and (N % (4 * vec) == 0)
+    ):
         return 2
     return 1
+
+
+def _is_flat_preA(preA) -> bool:
+    return preA is not None and isinstance(preA, (list, tuple)) and len(preA) == 7 and preA[0].ndim == 3
 
 
 def sw_linear_matmul(
@@ -1972,48 +1992,89 @@ def sw_linear_matmul(
     preWT=None,
     A_ht: Optional[mx.array] = None,
     M_override: Optional[int] = None,
+    flat_k2: bool = True,
+    bf16_transient_fp16: bool = True,
+    bf16_fp16_guard: bool = True,
+    zero_mask_peel: bool = True,
+    out_dtype=None,
+    return_leaves: bool = False,
+    m1_nn_fallback: bool = True,
 ) -> mx.array:
     """
-    Compute `A @ W.T` using Strassen-Winograd with tile-aligned peeling.
-
-    If `depth` is `None`, selects recursion depth automatically (`0` fallback when
-    `M < 1536` or `min(K, N) < 2048`, `k = 2` for FP16 when `M >= 3840` and
-    `min(K, N) >= 4096`, otherwise `k = 1`).
+    Compute `A @ W.T` using Strassen-Winograd (`Flat 7xBatch7` at k=2 with zero-row masking/padding
+    and transient FP16 for BF16, or recursive 6th-leaf-fused SW at k=1 / FP32 / row-scaled).
     """
+    is_flat_pA = _is_flat_preA(preA)
     if A is not None:
         M, K = A.shape
-        dtype = A.dtype
+        dtype = A.dtype if out_dtype is None else out_dtype
     else:
         assert preA is not None and len(preA) == 7 and M_override is not None
         M = M_override
-        K = preA[0].shape[1] * 2
-        dtype = preA[0].dtype
+        K = preA[0].shape[2] * 4 if is_flat_pA else preA[0].shape[1] * 2
+        dtype = out_dtype if out_dtype is not None else preA[0].dtype
     N = W.shape[0]
 
-    if W.dtype != dtype or dtype not in (mx.float16, mx.bfloat16, mx.float32):
+    def _native_fallback():
         assert A is not None
+        if m1_nn_fallback and dtype == mx.float16 and K >= 8192 and M >= 512:
+            from .calibration import has_m1_nt_cliff
+            if has_m1_nt_cliff():
+                return mx.matmul(A, mx.contiguous(W.T))
         return mx.matmul(A, W.T)
+
+    if W.dtype != dtype or dtype not in (mx.float16, mx.bfloat16, mx.float32):
+        return _native_fallback()
 
     if backend == "pure" and peel_rows is None and outlier_threshold is None:
         assert A is not None
         if depth is not None and depth <= 0:
-            return mx.matmul(A, W.T)
+            return _native_fallback()
         if depth is None and M < 1536:
-            return mx.matmul(A, W.T)
+            return _native_fallback()
         return pure_sw_linear_k1(A, W, peel_head=peel_head, preA=preA)
 
     if depth is None:
-        depth = _default_dense_depth(M, K, N, dtype)
+        depth = _default_dense_depth(M, K, N, dtype, bf16_transient_fp16=bf16_transient_fp16)
     if depth <= 0:
-        assert A is not None
-        return mx.matmul(A, W.T)
+        return _native_fallback()
 
     vec = 4 if dtype == mx.float32 else 8
     while depth > 0 and ((K % ((1 << depth) * vec) != 0) or (N % ((1 << depth) * vec) != 0)):
         depth -= 1
     if depth <= 0:
-        assert A is not None
-        return mx.matmul(A, W.T)
+        return _native_fallback()
+
+    # Fast A0+A1+A3 Flat 7xBatch7 k=2 path (dense FP16 & transient-FP16 BF16)
+    if (
+        depth == 2
+        and flat_k2
+        and backend == "metal"
+        and not row_scale
+        and peel_rows is None
+        and (outlier_threshold is None or outlier_threshold <= 0.0)
+        and (dtype == mx.float16 or (dtype == mx.bfloat16 and bf16_transient_fp16))
+        and (preA is None or is_flat_pA)
+        and (preWT is None or _is_flat_preA(preWT))
+        and (zero_mask_peel or (peel_head == 0 and M % 256 == 0))
+    ):
+        from .flat_k2 import check_bf16_fp16_safe, sw_flat_k2_dense
+        safe = True
+        if dtype == mx.bfloat16 and bf16_fp16_guard and A is not None and not is_flat_pA:
+            safe = check_bf16_fp16_safe(A, mask_head=peel_head)
+        if safe:
+            return sw_flat_k2_dense(
+                A, W,
+                mask_head=peel_head,
+                preA7=preA if is_flat_pA else None,
+                preW7=preWT if _is_flat_preA(preWT) else None,
+                A_head=A_ht,
+                M_override=M,
+                out_dtype=dtype,
+                return_leaves=return_leaves,
+            )
+        # Overflow guard triggered on BF16 -> safely fall back to BF16 k=1
+        depth = 1
 
     alignM = 64 << depth
 
@@ -2125,14 +2186,20 @@ class SWConfig:
         enabled: bool = True,
         backend: str = "metal",        # "metal" | "pure"
         max_depth_fp16: int = 2,
-        max_depth_bf16: int = 1,
+        max_depth_bf16: int = 1,       # Pure-BF16 cap; BF16 uses k=2 via transient FP16 when enabled
         max_depth_fp32: int = 1,
         min_M: int = 1536,
         min_M_quantized: int = 768,    # Quantized (Q4/Q8) crossover threshold (M >= 768)
         min_K: int = 2048,
         min_N: int = 2048,
-        min_M_k2: int = 3840,          # Empirically optimal: k=1 for S=2048,3003; k=2 for S>=4096
+        min_M_k2: int = 2048,          # Flat 7xBatch7 + A3 beats k=1 from S=2048+ on M1-M4
         min_KN_k2: int = 4096,
+        flat_k2: bool = True,          # A0: one-pass Flat 7xBatch7 <4,4,4;49> transforms at k=2
+        bf16_transient_fp16: bool = True,   # A1: run BF16 k=2 in transient FP16 (faster + ~2.5x lower error)
+        bf16_fp16_guard: str = "down_only", # "none" | "down_only" | "non_norm" | "all" (absmax overflow check)
+        zero_mask_peel: bool = True,        # A3: zero-row masking & padding in Flat k=2 instead of 256-row peel
+        mega_fuse_swiglu: bool = True,      # I3: PackC(gate)+PackC(up)->SwiGLU->FlatA(down) mega-fusion (auto-gated on M3/M4+)
+        m1_nn_fallback: bool = True,        # I2: copyT+NN fallback on M1 (g13) large-K non-SW shapes
         row_scale_mode: str = "none",  # "none" | "all" | "non_norm" | "down_only"
         pow2_scale: bool = True,       # Exact exponent-only power-of-2 row scaling (0 mantissa loss)
         peel_head: int = 1,            # 0 or 1 (<bos> row peeling; 1 prevents <bos> contamination)
@@ -2141,9 +2208,9 @@ class SWConfig:
         skip_peel_on_cache_offset: bool = True,         # Skip head peel when KV cache offset > 0 (prefix/chunked prefill)
         outlier_threshold: Optional[float] = None,      # Optional dynamic SIMD row_absmax threshold (e.g. 32.0 * median)
         outlier_mode: str = "down_only",                # "all" | "non_norm" | "down_only"
-        shared_A: bool = True,         # Share _FUSED_A between gate_proj & up_proj (0% weight RAM)
-        fuse_swiglu_A: bool = False,   # Fuse SiLU(gate)*up directly into down_proj _FUSED_A (M >= 4096)
-        fuse_rmsnorm_A: bool = False,  # Fuse RMSNorm directly into q_proj & gate/up Shared-A (M >= 4096)
+        shared_A: bool = True,         # Share _FUSED_A / FlatA between gate_proj & up_proj (0% weight RAM)
+        fuse_swiglu_A: bool = True,    # I4: Fuse SiLU(gate)*up directly into down_proj _FUSED_A (M >= 4096, k=1/rec)
+        fuse_rmsnorm_A: bool = True,   # I4: Fuse RMSNorm directly into q_proj & gate/up Shared-A (M >= 4096, k=1/rec)
         apply_to_lm_head: bool = False,
     ):
         self.enabled = enabled
@@ -2157,6 +2224,12 @@ class SWConfig:
         self.min_N = min_N
         self.min_M_k2 = min_M_k2
         self.min_KN_k2 = min_KN_k2
+        self.flat_k2 = flat_k2
+        self.bf16_transient_fp16 = bf16_transient_fp16
+        self.bf16_fp16_guard = bf16_fp16_guard
+        self.zero_mask_peel = zero_mask_peel
+        self.mega_fuse_swiglu = mega_fuse_swiglu
+        self.m1_nn_fallback = m1_nn_fallback
         self.row_scale_mode = row_scale_mode
         self.pow2_scale = pow2_scale
         self.peel_head = peel_head
@@ -2171,19 +2244,31 @@ class SWConfig:
         self.apply_to_lm_head = apply_to_lm_head
         self._cache_offset_positive: bool = False
 
+    def effective_max_depth(self, dtype) -> int:
+        if dtype == mx.float16:
+            return self.max_depth_fp16
+        if dtype == mx.bfloat16:
+            if self.flat_k2 and self.bf16_transient_fp16 and self.backend == "metal":
+                return max(self.max_depth_bf16, self.max_depth_fp16)
+            return self.max_depth_bf16
+        if dtype == mx.float32:
+            return self.max_depth_fp32
+        return 0
+
+    def should_check_bf16_guard(self, layer_name: str) -> bool:
+        g = self.bf16_fp16_guard
+        if not g or g == "none":
+            return False
+        if g is True or g == "all":
+            return True
+        return self._matches_mode(str(g), layer_name)
+
     def pick_depth(self, M: int, K: int, N: int, dtype) -> int:
         if not self.enabled:
             return 0
         if M < self.min_M or K < self.min_K or N < self.min_N:
             return 0
-        if dtype == mx.float16:
-            max_d = self.max_depth_fp16
-        elif dtype == mx.bfloat16:
-            max_d = self.max_depth_bf16
-        elif dtype == mx.float32:
-            max_d = self.max_depth_fp32
-        else:
-            return 0
+        max_d = self.effective_max_depth(dtype)
         if self.backend == "pure":
             max_d = min(max_d, 1)
         if max_d <= 0:
@@ -2286,19 +2371,27 @@ class SWLinear(nn.Module):
         self._cfg = cfg
         self._name = name
 
-    def __call__(self, x: Optional[mx.array], preA=None, A_ht: Optional[mx.array] = None, orig_shape=None) -> mx.array:
+    def __call__(
+        self,
+        x: Optional[mx.array],
+        preA=None,
+        A_ht: Optional[mx.array] = None,
+        orig_shape=None,
+        out_dtype=None,
+        return_leaves: bool = False,
+    ):
         if x is not None:
             orig_shape = x.shape
             K = orig_shape[-1]
             M = x.size // K
-            dtype = x.dtype
+            dtype = x.dtype if out_dtype is None else out_dtype
         else:
             assert orig_shape is not None and preA is not None
             K = orig_shape[-1]
             M = 1
             for d_sz in orig_shape[:-1]:
                 M *= d_sz
-            dtype = preA[0].dtype
+            dtype = out_dtype if out_dtype is not None else preA[0].dtype
         W = self.weight
         N = W.shape[0]
 
@@ -2308,6 +2401,11 @@ class SWLinear(nn.Module):
             depth = self._cfg.pick_depth(M, K, N, dtype)
 
         if depth == 0 or W.dtype != dtype:
+            assert not return_leaves
+            if self._cfg.m1_nn_fallback and dtype == mx.float16 and K >= 8192 and M >= 512 and "bias" not in self:
+                from .calibration import has_m1_nt_cliff
+                if has_m1_nt_cliff():
+                    return mx.matmul(x, mx.contiguous(W.T))
             if "bias" in self:
                 return mx.addmm(self.bias, x, W.T)
             return x @ W.T
@@ -2328,7 +2426,16 @@ class SWLinear(nn.Module):
             preA=preA,
             A_ht=A_ht,
             M_override=M,
+            flat_k2=self._cfg.flat_k2,
+            bf16_transient_fp16=self._cfg.bf16_transient_fp16,
+            bf16_fp16_guard=self._cfg.should_check_bf16_guard(self._name),
+            zero_mask_peel=self._cfg.zero_mask_peel,
+            out_dtype=dtype,
+            return_leaves=return_leaves,
+            m1_nn_fallback=self._cfg.m1_nn_fallback,
         )
+        if return_leaves:
+            return out
         if "bias" in self:
             out = out + self.bias
         return out.reshape(*orig_shape[:-1], N)
@@ -2461,14 +2568,14 @@ def _install_cache_offset_hook(model: nn.Module, cfg: SWConfig) -> None:
 
 
 def _is_standard_swiglu_mlp(mlp: nn.Module) -> bool:
-    """Verify `mlp` is a standard 3-projection `down_proj(swiglu(gate_proj(x), up_proj(x)))` block."""
+    """Verify `mlp` is a standard 3-projection SwiGLU block (`down_proj(silu(gate_proj(x)) * up_proj(x))`)."""
     if not all(hasattr(mlp, a) for a in ("gate_proj", "up_proj", "down_proj")):
         return False
     if set(mlp.children().keys()) != {"gate_proj", "up_proj", "down_proj"}:
         return False
     try:
         src = inspect.getsource(mlp.__class__.__call__)
-        return "swiglu" in src
+        return ("swiglu" in src) or ("silu" in src and "gate_proj" in src and "up_proj" in src)
     except (OSError, TypeError):
         return mlp.__class__.__name__ == "MLP"
 
@@ -2531,12 +2638,66 @@ def patch_model_sw(model: nn.Module, cfg: Optional[SWConfig] = None, shared_A: O
                             M = x.size // K
                             W_g = mlp_mod.gate_proj.weight
                             N = W_g.shape[0]
-                            depth = layer_cfg.pick_depth(M, K, N, x.dtype)
+                            dt = x.dtype
+                            depth = layer_cfg.pick_depth(M, K, N, dt)
                             ph, prows = layer_cfg.resolve_peel("gate_proj", x.shape, depth) if depth > 0 else (0, None)
                             othr = layer_cfg.get_outlier_threshold("gate_proj")
-                            if depth > 0 and x.dtype == W_g.dtype and prows is None and othr is None:
+                            rscale = layer_cfg.should_row_scale("gate_proj")
+
+                            # A0+A1+A3+I3: Flat 7xBatch7 k=2 Shared-A + optional k=2 PackC->SwiGLU->FlatA mega-fusion
+                            use_flat = (
+                                depth == 2
+                                and layer_cfg.flat_k2
+                                and layer_cfg.backend == "metal"
+                                and not rscale
+                                and prows is None
+                                and othr is None
+                                and dt == W_g.dtype
+                                and (dt == mx.float16 or (dt == mx.bfloat16 and layer_cfg.bf16_transient_fp16))
+                                and (layer_cfg.zero_mask_peel or (ph == 0 and M % 256 == 0))
+                            )
+                            if use_flat:
+                                from .calibration import supports_mega_fuse_k2
+                                from .flat_k2 import mega_fuse_swiglu_flat_k2, precompute_flat_A
                                 A = x.reshape(M, K)
-                                rscale = layer_cfg.should_row_scale("gate_proj")
+                                pA7 = precompute_flat_A(A, mask_head=ph)
+
+                                # Check if I3 k=2 mega-fusion can fuse gate/up PackC + SwiGLU + down FlatA
+                                W_d = mlp_mod.down_proj.weight
+                                d_down = layer_cfg.pick_depth(M, N, W_d.shape[0], dt)
+                                d_ph, d_prows = layer_cfg.resolve_peel(mlp_mod.down_proj._name, (*x.shape[:-1], N), d_down) if d_down > 0 else (0, None)
+                                d_othr = layer_cfg.get_outlier_threshold(mlp_mod.down_proj._name)
+                                can_mega = (
+                                    layer_cfg.mega_fuse_swiglu
+                                    and supports_mega_fuse_k2()
+                                    and d_down == 2
+                                    and ph == 0
+                                    and d_prows is None
+                                    and d_othr is None
+                                    and not layer_cfg.should_row_scale(mlp_mod.down_proj._name)
+                                    and "bias" not in mlp_mod.gate_proj
+                                    and "bias" not in mlp_mod.up_proj
+                                    and W_d.dtype == dt
+                                )
+                                if can_mega:
+                                    g_leaves = mlp_mod.gate_proj(x, preA=pA7, out_dtype=dt, return_leaves=True)
+                                    u_leaves = mlp_mod.up_proj(x, preA=pA7, out_dtype=dt, return_leaves=True)
+                                    down_A7, A_head = mega_fuse_swiglu_flat_k2(
+                                        g_leaves, u_leaves, M, N, mask_head=d_ph, head_dtype=dt,
+                                    )
+                                    return mlp_mod.down_proj(
+                                        None,
+                                        preA=down_A7,
+                                        A_ht=A_head,
+                                        orig_shape=(*x.shape[:-1], N),
+                                        out_dtype=dt,
+                                    )
+
+                                g = mlp_mod.gate_proj(x, preA=pA7)
+                                u = mlp_mod.up_proj(x, preA=pA7)
+                                return mlp_mod.down_proj(swiglu(g, u))
+                            elif depth > 0 and dt == W_g.dtype and prows is None and othr is None:
+                                A = x.reshape(M, K)
                                 pA = precompute_A(
                                     A, depth, rscale, ph,
                                     backend=layer_cfg.backend, pow2_scale=layer_cfg.pow2_scale,
@@ -2549,7 +2710,12 @@ def patch_model_sw(model: nn.Module, cfg: Optional[SWConfig] = None, shared_A: O
                             g, u = mlp_mod.gate_proj(x), mlp_mod.up_proj(x)
 
                         M_gu = g.size // g.shape[-1]
-                        if layer_cfg.fuse_swiglu_A and layer_cfg.enabled and M_gu >= 4096:
+                        if (
+                            layer_cfg.fuse_swiglu_A
+                            and layer_cfg.enabled
+                            and M_gu >= 4096
+                            and not (layer_cfg.flat_k2 and layer_cfg.pick_depth(M_gu, g.shape[-1], mlp_mod.down_proj.weight.shape[0], g.dtype) == 2)
+                        ):
                             return sw_down_from_gate_up(mlp_mod.down_proj, g, u)
                         return mlp_mod.down_proj(swiglu(g, u))
                     return _call
@@ -2625,6 +2791,7 @@ def patch_model_sw(model: nn.Module, cfg: Optional[SWConfig] = None, shared_A: O
                             q_align = 64 << q_depth if q_depth > 0 else 1
                             if (
                                 q_depth > 0
+                                and not (layer_cfg.flat_k2 and q_depth == 2)
                                 and q_ph == 0
                                 and q_prows is None
                                 and (not q_rs)
@@ -2646,7 +2813,14 @@ def patch_model_sw(model: nn.Module, cfg: Optional[SWConfig] = None, shared_A: O
                             g_rs = layer_cfg.should_row_scale(blk.mlp.gate_proj._name)
                             g_align = 64 << g_depth if g_depth > 0 else 1
                             g_mainM = ((M - g_ph) // g_align) * g_align if g_depth > 0 else 0
-                            if g_depth > 0 and g_prows is None and (not g_rs) and g_mainM > 0 and (K // 16 <= 1024):
+                            if (
+                                g_depth > 0
+                                and not (layer_cfg.flat_k2 and g_depth == 2)
+                                and g_prows is None
+                                and (not g_rs)
+                                and g_mainM > 0
+                                and (K // 16 <= 1024)
+                            ):
                                 ln2 = blk.post_attention_layernorm
                                 H2d = h.reshape(M, K)
                                 preA7 = _call_fused_rmsnorm_A7(H2d, ln2.weight, ln2.eps, g_ph, g_mainM, K, dt)

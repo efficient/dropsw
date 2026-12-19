@@ -22,6 +22,7 @@ from .linear import (
     _build_arbitrary_peel_plan,
     _call_fused_swiglu_A,
     _install_cache_offset_hook,
+    _is_flat_preA,
     _is_standard_swiglu_mlp,
     _slice_ht_2d,
     _sw_nt_rec,
@@ -267,10 +268,25 @@ def call_dequant_fused_WT(
     )
 
 
-def _default_quant_depth(M: int, K: int, N: int, dtype) -> int:
+def _default_quant_depth(
+    M: int,
+    K: int,
+    N: int,
+    dtype,
+    group_size: int = 64,
+    flat_k2: bool = True,
+    bf16_transient_fp16: bool = True,
+) -> int:
     if M < 768 or min(K, N) < 2048:
         return 0
-    if dtype == mx.float16 and M >= 3840 and min(K, N) >= 4096 and (K % 32 == 0) and (N % 32 == 0):
+    if (
+        (dtype == mx.float16 or (dtype == mx.bfloat16 and flat_k2 and bf16_transient_fp16))
+        and M >= 2048
+        and min(K, N) >= 4096
+        and (K % 32 == 0)
+        and (N % 32 == 0)
+        and ((not flat_k2) or ((K // 4) % group_size == 0))
+    ):
         return 2
     return 1
 
@@ -291,21 +307,25 @@ def sw_quantized_matmul(
     preA=None,
     A_ht: Optional[mx.array] = None,
     M_override: Optional[int] = None,
-) -> mx.array:
+    flat_k2: bool = True,
+    bf16_transient_fp16: bool = True,
+    bf16_fp16_guard: bool = True,
+    zero_mask_peel: bool = True,
+    out_dtype=None,
+    return_leaves: bool = False,
+):
     """
-    Drop-in 0%-permanent-FP16-RAM quantized matmul via fused `dequant_fused_WT` + Strassen-Winograd.
-
-    If `depth` is `None`, selects recursion depth automatically (`0` fallback to
-    `mx.quantized_matmul` when `M < 768` or `min(K, N) < 2048`, `k = 2` for FP16 when
-    `M >= 3840` and `min(K, N) >= 4096`, otherwise `k = 1`).
+    Drop-in 0%-permanent-FP16-RAM quantized matmul via fused `dequant_fused_WT` + Strassen-Winograd
+    (`Flat 7xBatch7` at k=2 with transient FP16 for BF16 and zero-row masking/padding, or k=1).
     """
+    is_flat_pA = _is_flat_preA(preA)
     if A is not None:
         M = A.shape[0]
-        dt = A.dtype
+        dt = A.dtype if out_dtype is None else out_dtype
     else:
         assert preA is not None and len(preA) == 7 and M_override is not None
         M = M_override
-        dt = preA[0].dtype
+        dt = out_dtype if out_dtype is not None else preA[0].dtype
 
     def _qmm_fallback():
         assert A is not None
@@ -326,10 +346,40 @@ def sw_quantized_matmul(
         return _qmm_fallback()
 
     if depth is None:
-        depth = _default_quant_depth(M, K, N, dt)
+        depth = _default_quant_depth(
+            M, K, N, dt, group_size=group_size, flat_k2=flat_k2, bf16_transient_fp16=bf16_transient_fp16,
+        )
     if depth <= 0:
         return _qmm_fallback()
     if depth >= 2 and ((K % 32 != 0) or (N % 32 != 0)):
+        depth = 1
+
+    # Fast A0+A1+A3 Flat 7xBatch7 k=2 quantized path (Q4/Q8, FP16 & transient-FP16 BF16)
+    if (
+        depth == 2
+        and flat_k2
+        and ((K // 4) % group_size == 0)
+        and peel_rows is None
+        and (outlier_threshold is None or outlier_threshold <= 0.0)
+        and (dt == mx.float16 or (dt == mx.bfloat16 and bf16_transient_fp16))
+        and (preA is None or is_flat_pA)
+        and (zero_mask_peel or (peel_head == 0 and M % 256 == 0))
+    ):
+        from .flat_k2 import check_bf16_fp16_safe, sw_flat_k2_quantized
+        safe = True
+        if dt == mx.bfloat16 and bf16_fp16_guard and A is not None and not is_flat_pA:
+            safe = check_bf16_fp16_safe(A, mask_head=peel_head)
+        if safe:
+            return sw_flat_k2_quantized(
+                A, wq, sc, bi,
+                N=N, K=K, bits=bits, group_size=group_size,
+                mask_head=peel_head,
+                preA7=preA if is_flat_pA else None,
+                A_head=A_ht,
+                M_override=M,
+                out_dtype=dt,
+                return_leaves=return_leaves,
+            )
         depth = 1
 
     alignM = 64 << depth
@@ -425,7 +475,7 @@ class SWQuantizedLinear(nn.Module):
             return 0
         if (K % 16 != 0) or (N % 16 != 0) or ((K // 2) % gs != 0):
             return 0
-        max_d = cfg.max_depth_fp16 if dt == mx.float16 else cfg.max_depth_bf16
+        max_d = cfg.effective_max_depth(dt)
         if max_d <= 0:
             return 0
         if (
@@ -434,28 +484,37 @@ class SWQuantizedLinear(nn.Module):
             and min(K, N) >= cfg.min_KN_k2
             and (K % 32 == 0)
             and (N % 32 == 0)
+            and ((not cfg.flat_k2) or ((K // 4) % gs == 0))
         ):
             return 2
         return 1
 
-    def __call__(self, x: Optional[mx.array], preA=None, A_ht: Optional[mx.array] = None, orig_shape=None) -> mx.array:
+    def __call__(
+        self,
+        x: Optional[mx.array],
+        preA=None,
+        A_ht: Optional[mx.array] = None,
+        orig_shape=None,
+        out_dtype=None,
+        return_leaves: bool = False,
+    ):
         if x is not None:
             orig_shape = x.shape
             K = orig_shape[-1]
             M = x.size // K
-            dt = x.dtype
+            dt = x.dtype if out_dtype is None else out_dtype
         else:
             assert orig_shape is not None and preA is not None
             K = orig_shape[-1]
             M = 1
             for d_sz in orig_shape[:-1]:
                 M *= d_sz
-            dt = preA[0].dtype
+            dt = out_dtype if out_dtype is not None else preA[0].dtype
         N = self.weight.shape[0]
 
         depth = self._pick_quant_depth(M, K, N, dt)
         if depth <= 0:
-            assert x is not None
+            assert x is not None and not return_leaves
             return self._fallback(x)
 
         cfg = self._cfg
@@ -472,7 +531,15 @@ class SWQuantizedLinear(nn.Module):
             preA=preA,
             A_ht=A_ht,
             M_override=M,
+            flat_k2=cfg.flat_k2,
+            bf16_transient_fp16=cfg.bf16_transient_fp16,
+            bf16_fp16_guard=cfg.should_check_bf16_guard(self._name),
+            zero_mask_peel=cfg.zero_mask_peel,
+            out_dtype=dt,
+            return_leaves=return_leaves,
         )
+        if return_leaves:
+            return out
         if "bias" in self:
             out = out + self.bias
         return out.reshape(*orig_shape[:-1], N)
@@ -569,10 +636,61 @@ def patch_quantized_model_sw(model: nn.Module, cfg: Optional[SWConfig] = None) -
                                 M = x.size // K
                                 N_g = mlp_mod.gate_proj.weight.shape[0]
                                 N_u = mlp_mod.up_proj.weight.shape[0]
-                                d_g = mlp_mod.gate_proj._pick_quant_depth(M, K, N_g, x.dtype)
-                                d_u = mlp_mod.up_proj._pick_quant_depth(M, K, N_u, x.dtype)
+                                dt = x.dtype
+                                d_g = mlp_mod.gate_proj._pick_quant_depth(M, K, N_g, dt)
+                                d_u = mlp_mod.up_proj._pick_quant_depth(M, K, N_u, dt)
                                 ph, prows = layer_cfg.resolve_peel("gate_proj", x.shape, d_g) if d_g > 0 else (0, None)
                                 othr = layer_cfg.get_outlier_threshold("gate_proj")
+
+                                use_flat = (
+                                    d_g == 2
+                                    and d_u == 2
+                                    and layer_cfg.flat_k2
+                                    and prows is None
+                                    and othr is None
+                                    and (dt == mx.float16 or (dt == mx.bfloat16 and layer_cfg.bf16_transient_fp16))
+                                    and (layer_cfg.zero_mask_peel or (ph == 0 and M % 256 == 0))
+                                )
+                                if use_flat:
+                                    from .calibration import supports_mega_fuse_k2
+                                    from .flat_k2 import mega_fuse_swiglu_flat_k2, precompute_flat_A
+                                    A = x.reshape(M, K)
+                                    pA7 = precompute_flat_A(A, mask_head=ph)
+
+                                    N_d = mlp_mod.down_proj.weight.shape[0]
+                                    d_down = mlp_mod.down_proj._pick_quant_depth(M, N_g, N_d, dt)
+                                    d_ph, d_prows = layer_cfg.resolve_peel(mlp_mod.down_proj._name, (*x.shape[:-1], N_g), d_down) if d_down > 0 else (0, None)
+                                    d_othr = layer_cfg.get_outlier_threshold(mlp_mod.down_proj._name)
+                                    can_mega = (
+                                        layer_cfg.mega_fuse_swiglu
+                                        and supports_mega_fuse_k2()
+                                        and d_down == 2
+                                        and N_g == N_u
+                                        and ph == 0
+                                        and d_prows is None
+                                        and d_othr is None
+                                        and not layer_cfg.should_row_scale(mlp_mod.down_proj._name)
+                                        and "bias" not in mlp_mod.gate_proj
+                                        and "bias" not in mlp_mod.up_proj
+                                    )
+                                    if can_mega:
+                                        g_leaves = mlp_mod.gate_proj(x, preA=pA7, out_dtype=dt, return_leaves=True)
+                                        u_leaves = mlp_mod.up_proj(x, preA=pA7, out_dtype=dt, return_leaves=True)
+                                        down_A7, A_head = mega_fuse_swiglu_flat_k2(
+                                            g_leaves, u_leaves, M, N_g, mask_head=d_ph, head_dtype=dt,
+                                        )
+                                        return mlp_mod.down_proj(
+                                            None,
+                                            preA=down_A7,
+                                            A_ht=A_head,
+                                            orig_shape=(*x.shape[:-1], N_g),
+                                            out_dtype=dt,
+                                        )
+
+                                    g = mlp_mod.gate_proj(x, preA=pA7)
+                                    u = mlp_mod.up_proj(x, preA=pA7)
+                                    return mlp_mod.down_proj(swiglu(g, u))
+
                                 if d_g > 0 and d_g == d_u and prows is None and othr is None:
                                     A = x.reshape(M, K)
                                     pA = precompute_A(A, d_g, False, ph, backend="metal")
@@ -584,7 +702,12 @@ def patch_quantized_model_sw(model: nn.Module, cfg: Optional[SWConfig] = None) -
                                 g, u = mlp_mod.gate_proj(x), mlp_mod.up_proj(x)
 
                             M_gu = g.size // g.shape[-1]
-                            if layer_cfg.fuse_swiglu_A and layer_cfg.enabled and M_gu >= 4096:
+                            if (
+                                layer_cfg.fuse_swiglu_A
+                                and layer_cfg.enabled
+                                and M_gu >= 4096
+                                and not (layer_cfg.flat_k2 and mlp_mod.down_proj._pick_quant_depth(M_gu, g.shape[-1], mlp_mod.down_proj.weight.shape[0], g.dtype) == 2)
+                            ):
                                 return _sw_qdown_from_gate_up(mlp_mod.down_proj, g, u)
                             return mlp_mod.down_proj(swiglu(g, u))
                         return _call
