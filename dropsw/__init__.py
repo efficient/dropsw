@@ -11,14 +11,25 @@ from typing import Optional
 
 import mlx.nn as nn
 
+from .attention import (
+    banded_sdpa,
+    make_banded_sdpa,
+    patch_attention_sw,
+)
 from .calibration import (
     calibrate_device,
     gpu_architecture,
     gpu_generation,
     make_calibrated_config,
+    pcore_count,
+    probe_nt_cliff,
 )
-from .coexec import sw_coexec_matmul
+from .coexec import (
+    run_cpu_flat_leaves_stacked,
+    sw_coexec_matmul,
+)
 from .flat_k2 import (
+    HeteroLeaves,
     mega_fuse_swiglu_flat_k2,
     precompute_flat_A,
     precompute_flat_WT_dense,
@@ -63,15 +74,22 @@ __all__ = [
     "patch_model",
     "patch_model_sw",
     "patch_quantized_model_sw",
+    "patch_attention_sw",
+    "banded_sdpa",
+    "make_banded_sdpa",
     "prefill",
     "plan_prefill_chunks",
     "calibrate_device",
     "make_calibrated_config",
     "gpu_architecture",
     "gpu_generation",
+    "pcore_count",
+    "probe_nt_cliff",
     "sw_linear_matmul",
     "sw_flat_k2_dense",
     "sw_flat_k2_quantized",
+    "HeteroLeaves",
+    "run_cpu_flat_leaves_stacked",
     "sw_coexec_matmul",
     "pure_sw_linear_k1",
     "sw_pure_mlx_nt_k1",
@@ -102,4 +120,5 @@ def patch_model(model: nn.Module, cfg: Optional[SWConfig] = None) -> int:
         cfg = SWConfig()
     n_dense = patch_model_sw(model, cfg)
     n_quant = patch_quantized_model_sw(model, cfg)
+    patch_attention_sw(model, cfg)
     return n_dense + n_quant

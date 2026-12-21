@@ -285,7 +285,7 @@ def _default_quant_depth(
         and min(K, N) >= 4096
         and (K % 32 == 0)
         and (N % 32 == 0)
-        and ((not flat_k2) or ((K // 4) % group_size == 0))
+        and (K % group_size == 0)
     ):
         return 2
     return 1
@@ -310,9 +310,12 @@ def sw_quantized_matmul(
     flat_k2: bool = True,
     bf16_transient_fp16: bool = True,
     bf16_fp16_guard: bool = True,
+    zero_sync_bf16_guard: bool = True,
     zero_mask_peel: bool = True,
     out_dtype=None,
     return_leaves: bool = False,
+    coexec_cpu_batches: int = 0,
+    coexec_threads: Optional[int] = None,
 ):
     """
     Drop-in 0%-permanent-FP16-RAM quantized matmul via fused `dequant_fused_WT` + Strassen-Winograd
@@ -358,7 +361,7 @@ def sw_quantized_matmul(
     if (
         depth == 2
         and flat_k2
-        and ((K // 4) % group_size == 0)
+        and (K % group_size == 0)
         and peel_rows is None
         and (outlier_threshold is None or outlier_threshold <= 0.0)
         and (dt == mx.float16 or (dt == mx.bfloat16 and bf16_transient_fp16))
@@ -366,8 +369,16 @@ def sw_quantized_matmul(
         and (zero_mask_peel or (peel_head == 0 and M % 256 == 0))
     ):
         from .flat_k2 import check_bf16_fp16_safe, sw_flat_k2_quantized
+        use_zs_guard = (
+            dt == mx.bfloat16
+            and bf16_fp16_guard
+            and zero_sync_bf16_guard
+            and A is not None
+            and not is_flat_pA
+            and not return_leaves
+        )
         safe = True
-        if dt == mx.bfloat16 and bf16_fp16_guard and A is not None and not is_flat_pA:
+        if dt == mx.bfloat16 and bf16_fp16_guard and not use_zs_guard and A is not None and not is_flat_pA:
             safe = check_bf16_fp16_safe(A, mask_head=peel_head)
         if safe:
             return sw_flat_k2_quantized(
@@ -379,6 +390,9 @@ def sw_quantized_matmul(
                 M_override=M,
                 out_dtype=dt,
                 return_leaves=return_leaves,
+                zero_sync_bf16_guard=use_zs_guard,
+                coexec_cpu_batches=coexec_cpu_batches,
+                coexec_threads=coexec_threads,
             )
         depth = 1
 
@@ -484,7 +498,7 @@ class SWQuantizedLinear(nn.Module):
             and min(K, N) >= cfg.min_KN_k2
             and (K % 32 == 0)
             and (N % 32 == 0)
-            and ((not cfg.flat_k2) or ((K // 4) % gs == 0))
+            and (K % gs == 0)
         ):
             return 2
         return 1
@@ -534,9 +548,12 @@ class SWQuantizedLinear(nn.Module):
             flat_k2=cfg.flat_k2,
             bf16_transient_fp16=cfg.bf16_transient_fp16,
             bf16_fp16_guard=cfg.should_check_bf16_guard(self._name),
+            zero_sync_bf16_guard=cfg.zero_sync_bf16_guard,
             zero_mask_peel=cfg.zero_mask_peel,
             out_dtype=dt,
             return_leaves=return_leaves,
+            coexec_cpu_batches=cfg.resolve_coexec_cpu_batches(M, K, N),
+            coexec_threads=cfg.coexec_threads,
         )
         if return_leaves:
             return out

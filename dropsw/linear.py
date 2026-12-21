@@ -1995,10 +1995,13 @@ def sw_linear_matmul(
     flat_k2: bool = True,
     bf16_transient_fp16: bool = True,
     bf16_fp16_guard: bool = True,
+    zero_sync_bf16_guard: bool = True,
     zero_mask_peel: bool = True,
     out_dtype=None,
     return_leaves: bool = False,
     m1_nn_fallback: bool = True,
+    coexec_cpu_batches: int = 0,
+    coexec_threads: Optional[int] = None,
 ) -> mx.array:
     """
     Compute `A @ W.T` using Strassen-Winograd (`Flat 7xBatch7` at k=2 with zero-row masking/padding
@@ -2059,8 +2062,16 @@ def sw_linear_matmul(
         and (zero_mask_peel or (peel_head == 0 and M % 256 == 0))
     ):
         from .flat_k2 import check_bf16_fp16_safe, sw_flat_k2_dense
+        use_zs_guard = (
+            dtype == mx.bfloat16
+            and bf16_fp16_guard
+            and zero_sync_bf16_guard
+            and A is not None
+            and not is_flat_pA
+            and not return_leaves
+        )
         safe = True
-        if dtype == mx.bfloat16 and bf16_fp16_guard and A is not None and not is_flat_pA:
+        if dtype == mx.bfloat16 and bf16_fp16_guard and not use_zs_guard and A is not None and not is_flat_pA:
             safe = check_bf16_fp16_safe(A, mask_head=peel_head)
         if safe:
             return sw_flat_k2_dense(
@@ -2072,6 +2083,9 @@ def sw_linear_matmul(
                 M_override=M,
                 out_dtype=dtype,
                 return_leaves=return_leaves,
+                zero_sync_bf16_guard=use_zs_guard,
+                coexec_cpu_batches=coexec_cpu_batches,
+                coexec_threads=coexec_threads,
             )
         # Overflow guard triggered on BF16 -> safely fall back to BF16 k=1
         depth = 1
@@ -2197,9 +2211,17 @@ class SWConfig:
         flat_k2: bool = True,          # A0: one-pass Flat 7xBatch7 <4,4,4;49> transforms at k=2
         bf16_transient_fp16: bool = True,   # A1: run BF16 k=2 in transient FP16 (faster + ~2.5x lower error)
         bf16_fp16_guard: str = "down_only", # "none" | "down_only" | "non_norm" | "all" (absmax overflow check)
+        zero_sync_bf16_guard: bool = True,  # P2: zero-sync in-kernel pow2 row-group shift (eliminates mx.eval stall)
         zero_mask_peel: bool = True,        # A3: zero-row masking & padding in Flat k=2 instead of 256-row peel
         mega_fuse_swiglu: bool = True,      # I3: PackC(gate)+PackC(up)->SwiGLU->FlatA(down) mega-fusion (auto-gated on M3/M4+)
-        m1_nn_fallback: bool = True,        # I2: copyT+NN fallback on M1 (g13) large-K non-SW shapes
+        m1_nn_fallback: bool = True,        # P3: runtime-probed copyT+NN fallback on large-K depth==0 shapes
+        banded_swa: bool = True,            # P2: exact banded evaluation of 2D boolean-masked sliding-window attention
+        banded_swa_block: int = 256,        # Query block size for banded sliding-window attention
+        shared_attn_A: bool = True,         # P2: share FlatA across sibling q_proj + gate_proj in gated GQA
+        coexec_leaf_split: bool = True,     # P1: Disjoint Flat-k=2 Leaf-Split (GPU 5/7 + CPU AMX/SME 2/7)
+        coexec_cpu_batches: int = 2,        # Number of inner batches (out of 7) assigned to CPU AMX/SME
+        coexec_min_flops: float = 2.0e11,   # Minimum cubic FLOPs (2*M*K*N) to engage Disjoint Leaf-Split
+        coexec_threads: Optional[int] = None,  # CPU P-core thread count (None = auto via sysctl)
         row_scale_mode: str = "none",  # "none" | "all" | "non_norm" | "down_only"
         pow2_scale: bool = True,       # Exact exponent-only power-of-2 row scaling (0 mantissa loss)
         peel_head: int = 1,            # 0 or 1 (<bos> row peeling; 1 prevents <bos> contamination)
@@ -2227,9 +2249,17 @@ class SWConfig:
         self.flat_k2 = flat_k2
         self.bf16_transient_fp16 = bf16_transient_fp16
         self.bf16_fp16_guard = bf16_fp16_guard
+        self.zero_sync_bf16_guard = zero_sync_bf16_guard
         self.zero_mask_peel = zero_mask_peel
         self.mega_fuse_swiglu = mega_fuse_swiglu
         self.m1_nn_fallback = m1_nn_fallback
+        self.banded_swa = banded_swa
+        self.banded_swa_block = banded_swa_block
+        self.shared_attn_A = shared_attn_A
+        self.coexec_leaf_split = coexec_leaf_split
+        self.coexec_cpu_batches = coexec_cpu_batches
+        self.coexec_min_flops = coexec_min_flops
+        self.coexec_threads = coexec_threads
         self.row_scale_mode = row_scale_mode
         self.pow2_scale = pow2_scale
         self.peel_head = peel_head
@@ -2262,6 +2292,18 @@ class SWConfig:
         if g is True or g == "all":
             return True
         return self._matches_mode(str(g), layer_name)
+
+    def resolve_coexec_cpu_batches(self, M: int, K: int, N: int) -> int:
+        if not self.coexec_leaf_split or self.coexec_cpu_batches <= 0:
+            return 0
+        if (2.0 * M * K * N) < self.coexec_min_flops:
+            return 0
+        b = min(6, max(1, int(self.coexec_cpu_batches)))
+        if M < 3072:
+            from .calibration import gpu_generation
+            if 0 < gpu_generation() <= 14:
+                b = min(b, 1)
+        return b
 
     def pick_depth(self, M: int, K: int, N: int, dtype) -> int:
         if not self.enabled:
@@ -2429,10 +2471,13 @@ class SWLinear(nn.Module):
             flat_k2=self._cfg.flat_k2,
             bf16_transient_fp16=self._cfg.bf16_transient_fp16,
             bf16_fp16_guard=self._cfg.should_check_bf16_guard(self._name),
+            zero_sync_bf16_guard=self._cfg.zero_sync_bf16_guard,
             zero_mask_peel=self._cfg.zero_mask_peel,
             out_dtype=dtype,
             return_leaves=return_leaves,
             m1_nn_fallback=self._cfg.m1_nn_fallback,
+            coexec_cpu_batches=self._cfg.resolve_coexec_cpu_batches(M, K, N),
+            coexec_threads=self._cfg.coexec_threads,
         )
         if return_leaves:
             return out

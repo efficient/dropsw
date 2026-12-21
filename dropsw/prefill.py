@@ -71,6 +71,34 @@ def _make_cache(model: nn.Module):
     return make_prompt_cache(model)
 
 
+def _supports_glimmer_layer_major(model: nn.Module) -> bool:
+    """Return True if `model` is a Muse Glimmer-style gated GQA + SWA/NoPE text backbone."""
+    backbone = getattr(model, "model", None)
+    if backbone is None or not hasattr(backbone, "layers") or not hasattr(backbone, "embed_tokens"):
+        return False
+    if not backbone.layers or not hasattr(backbone, "embed_eps") or not hasattr(backbone, "window"):
+        return False
+    layer0 = backbone.layers[0]
+    attn = getattr(layer0, "self_attn", None)
+    if attn is None:
+        return False
+    return (
+        all(
+            hasattr(attn, a)
+            for a in (
+                "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj",
+                "n_heads", "n_kv_heads", "head_dim", "scale",
+                "qk_scale_factor", "eps", "is_sliding", "use_rope",
+            )
+        )
+        and hasattr(layer0, "input_layernorm")
+        and hasattr(layer0, "post_attention_layernorm")
+        and hasattr(layer0, "pre_feedforward_layernorm")
+        and hasattr(layer0, "post_feedforward_layernorm")
+        and hasattr(layer0, "mlp")
+    )
+
+
 def _supports_layer_major(model: nn.Module) -> bool:
     """Return True if `model` is a standard Llama/Qwen-like text backbone safe for layer-major decoupled prefill."""
     backbone = getattr(model, "model", None)
@@ -153,8 +181,107 @@ def prefill(
 
     tok_pf = tok[:, :prefill_len]
 
-    # Decoupled full-M linear + blocked attention (only when cache is empty and supported)
+    # Decoupled full-M linear + blocked/banded attention (only when cache is empty and supported)
     cache_empty = all(getattr(c, "offset", 0) == 0 for c in cache if c is not None)
+    if layer_major and cache_empty and _supports_glimmer_layer_major(model):
+        from .attention import banded_sdpa
+        from mlx_lm.models.base import create_attention_mask, scaled_dot_product_attention
+
+        B, S = tok_pf.shape
+        backbone = model.model
+        h = mx.fast.rms_norm(backbone.embed_tokens(tok_pf), None, backbone.embed_eps)
+        swa_mask = None
+        swa_block = min(attn_block_size, 256)
+        for layer, c in zip(backbone.layers, cache):
+            residual = h
+            xn = layer.input_layernorm(h)
+            attn = layer.self_attn
+            if attn.is_sliding:
+                if swa_mask is None:
+                    swa_mask = create_attention_mask(xn, c, window_size=backbone.window)
+                # Calls SWGatedAttn (which shares FlatA across q_proj + gate_proj and uses banded_sdpa)
+                if hasattr(attn, "_sw_gated_call"):
+                    a_out = attn(xn, mask=swa_mask, cache=c)
+                else:
+                    q = attn.q_proj(xn).reshape(B, S, attn.n_heads, attn.head_dim)
+                    k = attn.k_proj(xn).reshape(B, S, attn.n_kv_heads, attn.head_dim)
+                    v = attn.v_proj(xn).reshape(B, S, attn.n_kv_heads, attn.head_dim)
+                    q = mx.fast.rms_norm(q, None, attn.eps) * attn.qk_scale_factor
+                    k = mx.fast.rms_norm(k, None, attn.eps)
+                    q = q.transpose(0, 2, 1, 3)
+                    k = k.transpose(0, 2, 1, 3)
+                    v = v.transpose(0, 2, 1, 3)
+                    if attn.use_rope:
+                        q = attn.rope(q, offset=0)
+                        k = attn.rope(k, offset=0)
+                    k, v = c.update_and_fetch(k, v)
+                    out = banded_sdpa(
+                        scaled_dot_product_attention, q, k, v,
+                        cache=c, scale=attn.scale, mask=swa_mask, block=swa_block,
+                    )
+                    out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
+                    out = out * mx.sigmoid(attn.gate_proj(xn))
+                    a_out = attn.o_proj(out)
+            else:
+                # Global full-causal NoPE layer: full-M linear projections + blocked causal SDPA
+                pA7 = None
+                q_cfg = getattr(attn.q_proj, "_cfg", None)
+                if (
+                    q_cfg is not None
+                    and q_cfg.enabled
+                    and q_cfg.shared_attn_A
+                    and q_cfg.flat_k2
+                    and (B * S) >= q_cfg.min_M_k2
+                ):
+                    from .attention import _proj_flat_k2_depth
+                    K_in = xn.shape[-1]
+                    if (
+                        _proj_flat_k2_depth(attn.q_proj, B * S, K_in, xn.dtype, q_cfg) == 2
+                        and _proj_flat_k2_depth(attn.gate_proj, B * S, K_in, xn.dtype, q_cfg) == 2
+                        and (q_cfg.zero_mask_peel or (B * S) % 256 == 0)
+                    ):
+                        from .flat_k2 import precompute_flat_A
+                        pA7 = precompute_flat_A(xn.reshape(B * S, K_in), mask_head=0)
+                q = (attn.q_proj(xn, preA=pA7) if pA7 is not None else attn.q_proj(xn)).reshape(B, S, attn.n_heads, attn.head_dim)
+                k = attn.k_proj(xn).reshape(B, S, attn.n_kv_heads, attn.head_dim)
+                v = attn.v_proj(xn).reshape(B, S, attn.n_kv_heads, attn.head_dim)
+                q = mx.fast.rms_norm(q, None, attn.eps) * attn.qk_scale_factor
+                k = mx.fast.rms_norm(k, None, attn.eps)
+                q = q.transpose(0, 2, 1, 3)
+                k = k.transpose(0, 2, 1, 3)
+                v = v.transpose(0, 2, 1, 3)
+                if attn.use_rope:
+                    q = attn.rope(q, offset=0)
+                    k = attn.rope(k, offset=0)
+                k, v = c.update_and_fetch(k, v)
+                if attn_block_size < S:
+                    a_outs = []
+                    for s in range(0, S, attn_block_size):
+                        e = min(s + attn_block_size, S)
+                        a_outs.append(
+                            scaled_dot_product_attention(
+                                q[:, :, s:e, :], k[:, :, :e, :], v[:, :, :e, :],
+                                cache=c, scale=attn.scale, mask="causal",
+                            )
+                        )
+                    out = mx.concatenate(a_outs, axis=2)
+                else:
+                    out = scaled_dot_product_attention(
+                        q, k, v, cache=c, scale=attn.scale, mask="causal",
+                    )
+                out = out.transpose(0, 2, 1, 3).reshape(B, S, -1)
+                gate = attn.gate_proj(xn, preA=pA7) if pA7 is not None else attn.gate_proj(xn)
+                out = out * mx.sigmoid(gate)
+                a_out = attn.o_proj(out)
+
+            h = residual + layer.post_attention_layernorm(a_out)
+            residual = h
+            h = residual + layer.post_feedforward_layernorm(
+                layer.mlp(layer.pre_feedforward_layernorm(h))
+            )
+            mx.eval(h, c.state)
+        return cache
+
     if layer_major and cache_empty and _supports_layer_major(model):
         B, S = tok_pf.shape
         backbone = model.model

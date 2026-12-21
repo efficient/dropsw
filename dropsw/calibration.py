@@ -4,12 +4,35 @@ Per-chip Apple Silicon architecture detection and quick install/runtime calibrat
 
 from __future__ import annotations
 
+import ctypes
+import os
 import re
 import time
 from functools import lru_cache
 from typing import Optional
 
 import mlx.core as mx
+
+
+@lru_cache(maxsize=1)
+def pcore_count() -> int:
+    """Return the number of Apple Silicon performance CPU cores (hw.perflevel0.physicalcpu)."""
+    try:
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        val = ctypes.c_int(0)
+        sz = ctypes.c_size_t(ctypes.sizeof(val))
+        rc = libc.sysctlbyname(
+            b"hw.perflevel0.physicalcpu",
+            ctypes.byref(val),
+            ctypes.byref(sz),
+            None,
+            0,
+        )
+        if rc == 0 and val.value > 0:
+            return int(val.value)
+    except Exception:
+        pass
+    return max(4, (os.cpu_count() or 8) - 2)
 
 
 @lru_cache(maxsize=1)
@@ -47,9 +70,41 @@ def supports_mega_fuse_k2() -> bool:
     return gen >= 15
 
 
+@lru_cache(maxsize=2)
+def probe_nt_cliff(dtype=mx.float16) -> bool:
+    """
+    Runtime microprobe (~15 ms, cached) testing whether unsplit large-K `NT` (`A @ W.T`)
+    exhibits a throughput cliff severe enough that transient `copyT + NN` (`A @ contiguous(W.T)`)
+    is faster on this GPU (e.g., Apple7 / M1 at K >= 8192).
+    """
+    try:
+        m, k, n = 1024, 12288, 4096
+        a = mx.random.normal((m, k), dtype=dtype)
+        w = mx.random.normal((n, k), dtype=dtype)
+        mx.eval(a, w)
+        # Warmup both paths
+        mx.eval(mx.matmul(a, w.T))
+        mx.eval(mx.matmul(a, mx.contiguous(w.T)))
+
+        t_nt = []
+        t_nn = []
+        for _ in range(3):
+            s = time.perf_counter()
+            mx.eval(mx.matmul(a, w.T))
+            t_nt.append(time.perf_counter() - s)
+            s = time.perf_counter()
+            mx.eval(mx.matmul(a, mx.contiguous(w.T)))
+            t_nn.append(time.perf_counter() - s)
+        t_nt.sort()
+        t_nn.sort()
+        return t_nn[1] < 0.93 * t_nt[1]
+    except Exception:
+        return gpu_generation() == 13
+
+
 def has_m1_nt_cliff() -> bool:
-    """M1 (g13) steel GEMM exhibits a 1.35x-1.48x NT slowdown at large K (e.g., K >= 8192)."""
-    return gpu_generation() == 13
+    """Return True if runtime probing detects an unsplit large-K NT cliff on this GPU."""
+    return probe_nt_cliff(mx.float16)
 
 
 @lru_cache(maxsize=4)
