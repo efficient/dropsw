@@ -48,6 +48,14 @@ from .linear import (
     sw_linear_matmul,
     sw_pure_mlx_nt_k1,
 )
+from .lookup_decode import (
+    NgramLookupIndex,
+    can_rollback_cache,
+    generate,
+    lookup_generate_step,
+    rollback_cache,
+    stream_generate,
+)
 from .moe import (
     sw_hybrid_7xB7_k2_f16,
     sw_moe_3d_zerocopy,
@@ -79,6 +87,12 @@ __all__ = [
     "make_banded_sdpa",
     "prefill",
     "plan_prefill_chunks",
+    "NgramLookupIndex",
+    "can_rollback_cache",
+    "rollback_cache",
+    "lookup_generate_step",
+    "stream_generate",
+    "generate",
     "calibrate_device",
     "make_calibrated_config",
     "gpu_architecture",
