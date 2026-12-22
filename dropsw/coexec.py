@@ -216,13 +216,24 @@ void dropsw_cpu_flat_leaves_stacked_f16(
     }
     f16* P7 = g_p7_scratch.data();
 
-    // L2-friendly tiling across M, N, and K (keeps BNNS out of large-K/N cache cliffs)
+    // L2-friendly tiling across M, N, and K (keeps BNNS out of large-K/N cache cliffs).
+    // Align tile dimensions to 64 elements (128 bytes in FP16) so every tile pointer and
+    // extent is AMX/SME-aligned and never triggers unaligned/odd-column BNNS faults.
+    auto align_tile = [](int dim, int subs, int align) {
+        if (subs <= 1 || dim <= align) return dim;
+        int t = (dim + subs - 1) / subs;
+        t = ((t + align - 1) / align) * align;
+        return std::min(dim, t);
+    };
     int eff_n_sub = (qn >= 3328) ? 3 : ((qn >= 2048) ? 2 : 1);
     int m_sub = (qm >= 1024 && eff_n_sub <= 2) ? 2 : 1;
     int k_sub = (qk >= 3328) ? 3 : ((qk >= 2048) ? 2 : 1);
-    int sub_m = (qm + m_sub - 1) / m_sub;
-    int sub_n = (qn + eff_n_sub - 1) / eff_n_sub;
-    int sub_k = (qk + k_sub - 1) / k_sub;
+    int sub_m = align_tile(qm, m_sub, 64);
+    int sub_n = align_tile(qn, eff_n_sub, 64);
+    int sub_k = align_tile(qk, k_sub, 64);
+    m_sub = (qm + sub_m - 1) / sub_m;
+    eff_n_sub = (qn + sub_n - 1) / sub_n;
+    k_sub = (qk + sub_k - 1) / sub_k;
     int total_tasks = b_cpu * 7 * m_sub * eff_n_sub;
     std::atomic<int> next_t(0);
 

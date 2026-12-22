@@ -446,29 +446,24 @@ def sw_quantized_matmul(
     )
 
 
-class SWQuantizedLinear(nn.Module):
+class SWQuantizedLinear(nn.QuantizedLinear):
     """Drop-in replacement for `mlx.nn.QuantizedLinear` with 0% permanent FP16/BF16 weight RAM."""
 
     def __init__(self, qlin: nn.QuantizedLinear, cfg: SWConfig, name: str = ""):
-        super().__init__()
+        nn.Module.__init__(self)
         self.weight = qlin.weight
         self.scales = qlin.scales
         self.biases = qlin.biases
         self.group_size = qlin.group_size
         self.bits = qlin.bits
-        if hasattr(qlin, "mode"):
-            self.mode = qlin.mode
+        self.mode = getattr(qlin, "mode", "affine")
         if "bias" in qlin:
             self.bias = qlin.bias
         self._cfg = cfg
         self._name = name
 
     def _fallback(self, x: mx.array) -> mx.array:
-        kwargs = {"transpose": True, "group_size": self.group_size, "bits": self.bits}
-        if hasattr(self, "mode"):
-            kwargs["mode"] = self.mode
-        out = mx.quantized_matmul(x, self.weight, self.scales, self.biases, **kwargs)
-        return out + self.bias if "bias" in self else out
+        return super().__call__(x)
 
     def _pick_quant_depth(self, M: int, K: int, N: int, dt) -> int:
         cfg = self._cfg
@@ -516,6 +511,8 @@ class SWQuantizedLinear(nn.Module):
             orig_shape = x.shape
             K = orig_shape[-1]
             M = x.size // K
+            if preA is None and not return_leaves and (not self._cfg.enabled or M < self._cfg.min_M_quantized):
+                return super().__call__(x)
             dt = x.dtype if out_dtype is None else out_dtype
         else:
             assert orig_shape is not None and preA is not None
@@ -616,6 +613,8 @@ def patch_quantized_model_sw(model: nn.Module, cfg: Optional[SWConfig] = None) -
         for k, v in list(module.children().items()):
             full = f"{prefix}.{k}" if prefix else k
             if isinstance(v, nn.QuantizedLinear) and not isinstance(v, SWQuantizedLinear):
+                if (not cfg.apply_to_lm_head) and ("lm_head" in full):
+                    continue
                 setattr(module, k, SWQuantizedLinear(v, cfg, name=full))
                 count += 1
             elif isinstance(v, list):
@@ -646,9 +645,19 @@ def patch_quantized_model_sw(model: nn.Module, cfg: Optional[SWConfig] = None) -
                     and isinstance(mlp.up_proj, SWQuantizedLinear)
                     and isinstance(mlp.down_proj, SWQuantizedLinear)
                 ):
-                    def _make_qmlp_call(mlp_mod, layer_cfg):
-                        def _call(x):
-                            if layer_cfg.shared_A and layer_cfg.enabled and not layer_cfg.should_row_scale("gate_proj"):
+                    orig_mlp_call = mlp.__class__.__call__
+
+                    def _make_qmlp_call(mlp_mod, layer_cfg, orig_call):
+                        def _call(x, *args, **kwargs):
+                            if (
+                                args
+                                or kwargs
+                                or not layer_cfg.enabled
+                                or x.ndim < 2
+                                or (x.size // x.shape[-1]) < layer_cfg.min_M_quantized
+                            ):
+                                return orig_call(mlp_mod, x, *args, **kwargs)
+                            if layer_cfg.shared_A and not layer_cfg.should_row_scale("gate_proj"):
                                 K = x.shape[-1]
                                 M = x.size // K
                                 N_g = mlp_mod.gate_proj.weight.shape[0]
@@ -729,11 +738,11 @@ def patch_quantized_model_sw(model: nn.Module, cfg: Optional[SWConfig] = None) -
                             return mlp_mod.down_proj(swiglu(g, u))
                         return _call
 
-                    mlp._sw_call = _make_qmlp_call(mlp, cfg)
+                    mlp._sw_call = _make_qmlp_call(mlp, cfg, orig_mlp_call)
                     mlp.__class__ = type(
                         "SWSharedQuantMLP",
                         (mlp.__class__,),
-                        {"__call__": lambda self, x: self._sw_call(x)},
+                        {"__call__": lambda self, x, *args, **kwargs: self._sw_call(x, *args, **kwargs)},
                     )
 
     return count

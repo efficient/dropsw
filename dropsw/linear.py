@@ -2398,11 +2398,11 @@ class SWConfig:
         return ph, None
 
 
-class SWLinear(nn.Module):
+class SWLinear(nn.Linear):
     """Drop-in replacement for `mlx.nn.Linear` with 0% permanent weight RAM overhead."""
 
     def __init__(self, linear: Optional[nn.Linear], cfg: SWConfig, name: str = "", weight: Optional[mx.array] = None):
-        super().__init__()
+        nn.Module.__init__(self)
         if linear is not None:
             self.weight = linear.weight
             if "bias" in linear:
@@ -2426,6 +2426,8 @@ class SWLinear(nn.Module):
             orig_shape = x.shape
             K = orig_shape[-1]
             M = x.size // K
+            if preA is None and not return_leaves and (not self._cfg.enabled or M < self._cfg.min_M):
+                return super().__call__(x)
             dtype = x.dtype if out_dtype is None else out_dtype
         else:
             assert orig_shape is not None and preA is not None
@@ -2448,9 +2450,7 @@ class SWLinear(nn.Module):
                 from .calibration import has_m1_nt_cliff
                 if has_m1_nt_cliff():
                     return mx.matmul(x, mx.contiguous(W.T))
-            if "bias" in self:
-                return mx.addmm(self.bias, x, W.T)
-            return x @ W.T
+            return super().__call__(x)
 
         A = x.reshape(M, K) if x is not None else None
         rscale = self._cfg.should_row_scale(self._name)
@@ -2593,8 +2593,13 @@ def _install_cache_offset_hook(model: nn.Module, cfg: SWConfig) -> None:
 
     def _sw_backbone_call(self, *args, **kwargs):
         hook_cfg = getattr(self, "_sw_hook_cfg", None)
-        if hook_cfg is None or not hook_cfg.skip_peel_on_cache_offset:
+        if hook_cfg is None or not hook_cfg.enabled or not hook_cfg.skip_peel_on_cache_offset:
             return orig_cls_call(self, *args, **kwargs)
+        inp = args[0] if args else kwargs.get("inputs", kwargs.get("inputs_embeds"))
+        if isinstance(inp, mx.array) and inp.ndim >= 2:
+            seq_len = int(inp.shape[0] * inp.shape[1]) if inp.ndim >= 2 else int(inp.size)
+            if seq_len < min(hook_cfg.min_M, hook_cfg.min_M_quantized):
+                return orig_cls_call(self, *args, **kwargs)
         cache = kwargs.get("cache", args[1] if len(args) > 1 else None)
         prev = hook_cfg._cache_offset_positive
         hook_cfg._cache_offset_positive = _detect_positive_cache_offset(cache)
@@ -2638,6 +2643,8 @@ def patch_model_sw(model: nn.Module, cfg: Optional[SWConfig] = None, shared_A: O
         for k, v in list(module.children().items()):
             full = f"{prefix}.{k}" if prefix else k
             if isinstance(v, nn.Linear) and not isinstance(v, SWLinear):
+                if (not cfg.apply_to_lm_head) and ("lm_head" in full):
+                    continue
                 setattr(module, k, SWLinear(v, cfg, name=full))
                 count += 1
             elif isinstance(v, list):

@@ -107,13 +107,16 @@ def make_banded_sdpa(orig_sdpa, block: int = 256, min_rows: Optional[int] = None
 
 def _is_glimmer_gated_attn(attn: nn.Module) -> bool:
     """Detect Muse Glimmer-style gated GQA attention with scaleless QK-norm."""
-    return all(
-        hasattr(attn, a)
-        for a in (
-            "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj",
-            "n_heads", "n_kv_heads", "head_dim", "scale",
-            "qk_scale_factor", "eps", "use_rope",
+    return (
+        all(
+            hasattr(attn, a)
+            for a in (
+                "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj",
+                "n_heads", "n_kv_heads", "head_dim", "scale",
+                "qk_scale_factor", "use_rope",
+            )
         )
+        and (hasattr(attn, "eps") or hasattr(attn, "qk_norm"))
     )
 
 
@@ -162,19 +165,24 @@ def patch_attention_sw(model: nn.Module, cfg) -> int:
         if attn is None:
             continue
 
-        # Path 1: Muse Glimmer gated GQA -> instance-level Shared-FlatA (q_proj + gate_proj) + Banded SWA
+        # Path 1: Muse Glimmer gated GQA -> instance-level Shared-FlatA (q_proj + gate_proj) + optional Banded SWA
         if _is_glimmer_gated_attn(attn) and not hasattr(attn, "_sw_gated_call") and base_sdpa is not None:
-            def _make_gated_attn_call(attn_mod, layer_cfg, orig_sdpa):
+            orig_attn_call = attn.__class__.__call__
+            attn_mod_pkg = sys.modules.get(attn.__class__.__module__)
+            muse_sdpa = getattr(attn_mod_pkg, "_attention_sdpa", None) if attn_mod_pkg is not None else None
+
+            def _make_gated_attn_call(attn_mod, layer_cfg, orig_sdpa, orig_call, custom_sdpa):
                 def _call(x: mx.array, mask=None, cache=None) -> mx.array:
                     B, L, K = x.shape
                     M = B * L
+                    if not layer_cfg.enabled or M < min(layer_cfg.min_M_k2, 2 * layer_cfg.banded_swa_block):
+                        return orig_call(attn_mod, x, mask=mask, cache=cache)
                     dt = x.dtype
 
                     # Shared FlatA between q_proj and gate_proj when both take Flat k=2
                     pA7 = None
                     if (
-                        layer_cfg.enabled
-                        and layer_cfg.shared_attn_A
+                        layer_cfg.shared_attn_A
                         and layer_cfg.flat_k2
                         and M >= layer_cfg.min_M_k2
                         and (dt == mx.float16 or (dt == mx.bfloat16 and layer_cfg.bf16_transient_fp16))
@@ -197,6 +205,9 @@ def patch_attention_sw(model: nn.Module, cfg) -> int:
                                 from .flat_k2 import precompute_flat_A
                                 pA7 = precompute_flat_A(x.reshape(M, K), mask_head=0)
 
+                    if pA7 is None and not layer_cfg.banded_swa:
+                        return orig_call(attn_mod, x, mask=mask, cache=cache)
+
                     if pA7 is not None:
                         q = attn_mod.q_proj(x, preA=pA7).reshape(B, L, attn_mod.n_heads, attn_mod.head_dim)
                     else:
@@ -204,8 +215,13 @@ def patch_attention_sw(model: nn.Module, cfg) -> int:
                     k = attn_mod.k_proj(x).reshape(B, L, attn_mod.n_kv_heads, attn_mod.head_dim)
                     v = attn_mod.v_proj(x).reshape(B, L, attn_mod.n_kv_heads, attn_mod.head_dim)
 
-                    q = mx.fast.rms_norm(q, None, attn_mod.eps) * attn_mod.qk_scale_factor
-                    k = mx.fast.rms_norm(k, None, attn_mod.eps)
+                    if hasattr(attn_mod, "qk_norm"):
+                        q = attn_mod.qk_norm(q)
+                        q = (q.astype(mx.float32) * attn_mod.qk_scale_factor).astype(q.dtype)
+                        k = attn_mod.qk_norm(k)
+                    else:
+                        q = mx.fast.rms_norm(q, None, attn_mod.eps) * attn_mod.qk_scale_factor
+                        k = mx.fast.rms_norm(k, None, attn_mod.eps)
 
                     q = q.transpose(0, 2, 1, 3)
                     k = k.transpose(0, 2, 1, 3)
@@ -219,11 +235,19 @@ def patch_attention_sw(model: nn.Module, cfg) -> int:
                     if cache is not None:
                         k, v = cache.update_and_fetch(k, v)
 
-                    if layer_cfg.enabled and layer_cfg.banded_swa:
+                    if layer_cfg.banded_swa:
                         out = banded_sdpa(
                             orig_sdpa, q, k, v,
                             cache=cache, scale=attn_mod.scale, mask=mask,
                             block=layer_cfg.banded_swa_block,
+                        )
+                    elif custom_sdpa is not None:
+                        out = custom_sdpa(
+                            q, k, v,
+                            cache=cache,
+                            scale=attn_mod.scale,
+                            mask=mask,
+                            sliding_window=getattr(attn_mod, "sliding_window", None),
                         )
                     else:
                         out = orig_sdpa(q, k, v, cache=cache, scale=attn_mod.scale, mask=mask)
@@ -238,7 +262,7 @@ def patch_attention_sw(model: nn.Module, cfg) -> int:
 
                 return _call
 
-            attn._sw_gated_call = _make_gated_attn_call(attn, cfg, base_sdpa)
+            attn._sw_gated_call = _make_gated_attn_call(attn, cfg, base_sdpa, orig_attn_call, muse_sdpa)
             attn.__class__ = type(
                 "SWGatedAttn",
                 (attn.__class__,),
@@ -248,7 +272,7 @@ def patch_attention_sw(model: nn.Module, cfg) -> int:
             continue
 
         # Path 2: Non-gated sliding-window models (e.g., Gemma 2/3, Mistral) -> module-level banded SDPA
-        if getattr(attn, "is_sliding", False) or hasattr(backbone, "window"):
+        if cfg.banded_swa and (getattr(attn, "is_sliding", False) or hasattr(backbone, "window")):
             mod_name = attn.__class__.__module__
             if mod_name not in patched_modules:
                 mod = sys.modules.get(mod_name)
